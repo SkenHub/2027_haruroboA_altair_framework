@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import shutil
 import threading
 import asyncio
@@ -35,6 +36,8 @@ from altair_interfaces.msg import (
     SolenoidCommand,
     RobomasCommand,
     RobomasFeedback,
+    VescCommand,
+    VescFeedback,
 )
 from altair_interfaces.srv import ConnectCan, ConnectEthCan, GetAvailablePorts, TriggerControl, StartBehavior
 from std_srvs.srv import Trigger
@@ -120,6 +123,7 @@ class WebServerROSNode(Node):
 
         # パブリッシャ辞書 (ブラウザからの操作指令をROS2トピックへ投げる用)
         self.publishers_dict = {}
+        self.can_tx_pub = self.create_publisher(Frame, '/altair/can/tx', 100)
 
         # ゲームコントローラー状態のパブリッシャ (ROS2標準 Joy & 従来互換 JSON)
         self.joy_pub = self.create_publisher(Joy, '/altair/joy', 10)
@@ -175,6 +179,17 @@ class WebServerROSNode(Node):
                             self.make_robomas_feedback_callback(name), 10,
                             callback_group=self.callback_group
                         )
+                elif module['type'] == 'vesc':
+                    name = module['name']
+                    topic = f"/altair/{name}/feedback"
+
+                    if topic not in self.mdd_feedbacks:
+                        self.get_logger().info(f"[WebNode] VESCフィードバック購読を開始: {topic}")
+                        self.mdd_feedbacks[topic] = self.create_subscription(
+                            VescFeedback, topic,
+                            self.make_vesc_feedback_callback(name), 10,
+                            callback_group=self.callback_group
+                        )
         except Exception as e:
             self.get_logger().error(f"MDDトピック同期失敗: {str(e)}")
 
@@ -199,6 +214,38 @@ class WebServerROSNode(Node):
             )
         return callback
 
+    def make_vesc_feedback_callback(self, name):
+        def callback(msg):
+            if not manager.active_connections:
+                return
+            telemetry_data = {
+                "type": "vesc_feedback",
+                "name": name,
+                "data": {
+                    "erpm": int(msg.erpm),
+                    "motor_rpm": float(msg.motor_rpm),
+                    "output_rpm": float(msg.output_rpm),
+                    "raw_angle_deg": float(msg.raw_angle_deg),
+                    "motor_angle_deg": float(msg.motor_angle_deg),
+                    "angle_deg": float(msg.angle_deg),
+                    "current_a": float(msg.current_a),
+                    "current_in_a": float(msg.current_in_a),
+                    "duty_percent": float(msg.duty_percent),
+                    "temp_fet": float(msg.temp_fet),
+                    "temp_motor": float(msg.temp_motor),
+                    "tacho": int(msg.tacho),
+                    "vin": float(msg.vin),
+                    "output_cmd": float(msg.output_cmd),
+                    "target": float(msg.target),
+                    "control_mode": str(msg.control_mode),
+                }
+            }
+            asyncio.run_coroutine_threadsafe(
+                manager.broadcast(telemetry_data),
+                self.loop
+            )
+        return callback
+
     def make_robomas_feedback_callback(self, name):
         def callback(msg):
             if not manager.active_connections:
@@ -215,6 +262,38 @@ class WebServerROSNode(Node):
                     "current_a": float(msg.current_a),
                     "temperature": int(msg.temperature),
                     "output_cmd": int(msg.output_cmd),
+                    "target": float(msg.target),
+                    "control_mode": str(msg.control_mode),
+                }
+            }
+            asyncio.run_coroutine_threadsafe(
+                manager.broadcast(telemetry_data),
+                self.loop
+            )
+        return callback
+
+    def make_vesc_feedback_callback(self, name):
+        def callback(msg):
+            if not manager.active_connections:
+                return
+            telemetry_data = {
+                "type": "vesc_feedback",
+                "name": name,
+                "data": {
+                    "erpm": int(msg.erpm),
+                    "motor_rpm": float(msg.motor_rpm),
+                    "output_rpm": float(msg.output_rpm),
+                    "raw_angle_deg": float(msg.raw_angle_deg),
+                    "motor_angle_deg": float(msg.motor_angle_deg),
+                    "angle_deg": float(msg.angle_deg),
+                    "current_a": float(msg.current_a),
+                    "current_in_a": float(msg.current_in_a),
+                    "duty_percent": float(msg.duty_percent),
+                    "temp_fet": float(msg.temp_fet),
+                    "temp_motor": float(msg.temp_motor),
+                    "tacho": int(msg.tacho),
+                    "vin": float(msg.vin),
+                    "output_cmd": float(msg.output_cmd),
                     "target": float(msg.target),
                     "control_mode": str(msg.control_mode),
                 }
@@ -317,6 +396,63 @@ class WebServerROSNode(Node):
         msg.mode = str(mode or "")
         msg.reset_zero = bool(reset_zero)
         self.publishers_dict[topic].publish(msg)
+
+    def publish_vesc_cmd(self, name, target=0.0, mode="", reset_zero=False):
+        topic = f"/altair/{name}/cmd"
+        if topic not in self.publishers_dict:
+            self.publishers_dict[topic] = self.create_publisher(VescCommand, topic, 10)
+
+        msg = VescCommand()
+        msg.target = float(target)
+        msg.mode = str(mode or "")
+        msg.reset_zero = bool(reset_zero)
+        self.publishers_dict[topic].publish(msg)
+
+    def publish_raw_can_tx(self, can_id, data, channel="default"):
+        try:
+            if isinstance(can_id, bool):
+                return
+            if isinstance(can_id, int):
+                sid = int(can_id)
+            elif isinstance(can_id, float):
+                if not math.isfinite(can_id) or not can_id.is_integer():
+                    return
+                sid = int(can_id)
+            else:
+                sid = int(str(can_id).strip(), 0)
+            if not (1 <= sid <= 0x7FF):
+                return
+        except Exception:
+            return
+
+        if not isinstance(data, (list, tuple, bytes, bytearray)):
+            return
+
+        payload = []
+        for x in list(data)[:8]:
+            try:
+                if isinstance(x, bool):
+                    v = int(x)
+                else:
+                    f = float(x)
+                    if not math.isfinite(f):
+                        return
+                    v = int(round(f))
+            except Exception:
+                return
+            payload.append(max(0, min(255, v)))
+
+        ch = str(channel or "default").strip().lower()
+        msg = Frame()
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.header.frame_id = ch if ch in ("can1", "can2", "both") else ""
+        msg.id = sid
+        msg.is_rtr = False
+        msg.is_extended = False
+        msg.is_error = False
+        msg.dlc = len(payload)
+        msg.data = payload + [0] * (8 - len(payload))
+        self.can_tx_pub.publish(msg)
 
     def on_sim_state(self, msg: String):
         if not manager.active_connections:
@@ -901,6 +1037,21 @@ async def websocket_endpoint(websocket: WebSocket):
                 )
             elif msg_type == "robomas_reset_zero":
                 ros_node.publish_robomas_cmd(name, target=0.0, mode="", reset_zero=True)
+            elif msg_type == "vesc_cmd":
+                ros_node.publish_vesc_cmd(
+                    name,
+                    target=msg.get("target", 0.0),
+                    mode=msg.get("mode", ""),
+                    reset_zero=False
+                )
+            elif msg_type == "vesc_reset_zero":
+                ros_node.publish_vesc_cmd(name, target=0.0, mode="", reset_zero=True)
+            elif msg_type == "raw_can_tx":
+                ros_node.publish_raw_can_tx(
+                    msg.get("id"),
+                    msg.get("data", []),
+                    msg.get("channel", "default"),
+                )
             elif msg_type == "gamepad_state":
                 axes_raw = msg.get("axes", [])
                 buttons_raw = msg.get("buttons", [])
@@ -939,7 +1090,9 @@ if os.path.exists(frontend_dir):
 
 # --- ROS2 ノードスピン実行スレッドの管理 ---
 def run_ros2_spin(node):
-    executor = rclpy.executors.MultiThreadedExecutor()
+    executor = rclpy.executors.MultiThreadedExecutor(
+        num_threads=max(4, os.cpu_count() or 4)
+    )
     executor.add_node(node)
     executor.spin()
 
