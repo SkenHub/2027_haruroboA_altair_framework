@@ -39,6 +39,12 @@
           "mode": 0
         }
       }
+    },
+    {
+      "name": "Servo1",
+      "type": "servo",
+      "base_id": "0x101",
+      "description": ""
     }
   ]
 }
