@@ -59,11 +59,23 @@ class ConnectionManager:
             self.active_connections.remove(websocket)
 
     async def broadcast(self, message: dict):
+        payload = json.dumps(message)
         for connection in list(self.active_connections):
             try:
-                await connection.send_json(message)
+                await connection.send_text(payload)
             except Exception:
                 pass
+
+    async def broadcast_many(self, messages: list):
+        if not messages or not self.active_connections:
+            return
+        payloads = [json.dumps(m) for m in messages]
+        for connection in list(self.active_connections):
+            for payload in payloads:
+                try:
+                    await connection.send_text(payload)
+                except Exception:
+                    break
 
 
 manager = ConnectionManager()
@@ -112,6 +124,10 @@ class WebServerROSNode(Node):
 
         # 汎用的に動的生成されたMDDフィードバックをキャプチャするサブスクライバ
         self.mdd_feedbacks = {}
+        self._ws_lock = threading.Lock()
+        self._pending_telemetry = {}
+        self._pending_raw_can = []
+        self._mdd_last_status = {}
 
         # サービスクライアントの作成
         self.get_ports_client = self.create_client(GetAvailablePorts, '/altair/can/get_ports')
@@ -142,6 +158,8 @@ class WebServerROSNode(Node):
         # 初回同期 + 2秒周期でモジュール設定ファイルを監視し、動的にMDDフィードバックサブスクライバを作成
         self.sync_mdd_subscriptions()
         self.create_timer(2.0, self.sync_mdd_subscriptions, callback_group=self.callback_group)
+        # WebSocket テレメトリ / CANログのバッチフラッシュ (30Hz)
+        self.create_timer(0.033, self.flush_ws_updates, callback_group=self.callback_group)
 
     def sync_mdd_subscriptions(self):
         """
@@ -193,57 +211,55 @@ class WebServerROSNode(Node):
         except Exception as e:
             self.get_logger().error(f"MDDトピック同期失敗: {str(e)}")
 
+    def flush_ws_updates(self):
+        if not manager.active_connections:
+            with self._ws_lock:
+                self._pending_telemetry.clear()
+                self._pending_raw_can.clear()
+            return
+        with self._ws_lock:
+            telemetry_msgs = list(self._pending_telemetry.values())
+            self._pending_telemetry.clear()
+            raw_lines = self._pending_raw_can
+            self._pending_raw_can = []
+
+        if raw_lines:
+            telemetry_msgs.extend(
+                {"type": "raw_can_frame", "data": line}
+                for line in raw_lines
+            )
+        if telemetry_msgs:
+            asyncio.run_coroutine_threadsafe(
+                manager.broadcast_many(telemetry_msgs),
+                self.loop
+            )
+
     def make_mdd_feedback_callback(self, name):
         def callback(msg):
             if not manager.active_connections:
                 return
+            status_val = int(msg.system_status)
             telemetry_data = {
                 "type": "mdd_feedback",
                 "name": name,
                 "data": {
                     "limit_switches": [bool(x) for x in msg.limit_switches],
                     "error_code": int(msg.error_code),
-                    "system_status": int(msg.system_status),
+                    "system_status": status_val,
                     "angles": [float(x) for x in msg.angles],
                     "speeds": [float(x) for x in msg.speeds]
                 }
             }
-            asyncio.run_coroutine_threadsafe(
-                manager.broadcast(telemetry_data),
-                self.loop
-            )
-        return callback
-
-    def make_vesc_feedback_callback(self, name):
-        def callback(msg):
-            if not manager.active_connections:
+            prev_status = self._mdd_last_status.get(name)
+            self._mdd_last_status[name] = status_val
+            if prev_status is not None and prev_status != status_val:
+                asyncio.run_coroutine_threadsafe(
+                    manager.broadcast(telemetry_data),
+                    self.loop
+                )
                 return
-            telemetry_data = {
-                "type": "vesc_feedback",
-                "name": name,
-                "data": {
-                    "erpm": int(msg.erpm),
-                    "motor_rpm": float(msg.motor_rpm),
-                    "output_rpm": float(msg.output_rpm),
-                    "raw_angle_deg": float(msg.raw_angle_deg),
-                    "motor_angle_deg": float(msg.motor_angle_deg),
-                    "angle_deg": float(msg.angle_deg),
-                    "current_a": float(msg.current_a),
-                    "current_in_a": float(msg.current_in_a),
-                    "duty_percent": float(msg.duty_percent),
-                    "temp_fet": float(msg.temp_fet),
-                    "temp_motor": float(msg.temp_motor),
-                    "tacho": int(msg.tacho),
-                    "vin": float(msg.vin),
-                    "output_cmd": float(msg.output_cmd),
-                    "target": float(msg.target),
-                    "control_mode": str(msg.control_mode),
-                }
-            }
-            asyncio.run_coroutine_threadsafe(
-                manager.broadcast(telemetry_data),
-                self.loop
-            )
+            with self._ws_lock:
+                self._pending_telemetry[("mdd_feedback", name)] = telemetry_data
         return callback
 
     def make_robomas_feedback_callback(self, name):
@@ -266,10 +282,8 @@ class WebServerROSNode(Node):
                     "control_mode": str(msg.control_mode),
                 }
             }
-            asyncio.run_coroutine_threadsafe(
-                manager.broadcast(telemetry_data),
-                self.loop
-            )
+            with self._ws_lock:
+                self._pending_telemetry[("robomas_feedback", name)] = telemetry_data
         return callback
 
     def make_vesc_feedback_callback(self, name):
@@ -298,10 +312,8 @@ class WebServerROSNode(Node):
                     "control_mode": str(msg.control_mode),
                 }
             }
-            asyncio.run_coroutine_threadsafe(
-                manager.broadcast(telemetry_data),
-                self.loop
-            )
+            with self._ws_lock:
+                self._pending_telemetry[("vesc_feedback", name)] = telemetry_data
         return callback
 
     def _format_raw_can_frame(self, direction: str, msg: Frame) -> str:
@@ -314,19 +326,19 @@ class WebServerROSNode(Node):
         if not manager.active_connections:
             return
         line = self._format_raw_can_frame("RX", msg)
-        asyncio.run_coroutine_threadsafe(
-            manager.broadcast({"type": "raw_can_frame", "data": line}),
-            self.loop
-        )
+        with self._ws_lock:
+            if len(self._pending_raw_can) >= 200:
+                self._pending_raw_can.pop(0)
+            self._pending_raw_can.append(line)
 
     def can_tx_raw_callback(self, msg: Frame):
         if not manager.active_connections:
             return
         line = self._format_raw_can_frame("TX", msg)
-        asyncio.run_coroutine_threadsafe(
-            manager.broadcast({"type": "raw_can_frame", "data": line}),
-            self.loop
-        )
+        with self._ws_lock:
+            if len(self._pending_raw_can) >= 200:
+                self._pending_raw_can.pop(0)
+            self._pending_raw_can.append(line)
 
     def can_status_callback(self, msg):
         status_data = {

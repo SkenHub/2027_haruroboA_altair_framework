@@ -1,3 +1,4 @@
+import time
 from typing import List
 from can_msgs.msg import Frame
 from altair_interfaces.msg import SolenoidCommand
@@ -12,6 +13,8 @@ class SolenoidClient:
         self.node = node
         self.name = name
         self.valves_state = [False] * 12
+        self._last_sent_valves = None
+        self._last_sent_at = 0.0
         self.cmd_pub = node.create_publisher(SolenoidCommand, f"/altair/{name}/cmd", 10)
 
     def set_valves(self, valves):
@@ -23,6 +26,11 @@ class SolenoidClient:
         while len(padded) < 12:
             padded.append(False)
         self.valves_state = padded
+        now = time.monotonic()
+        if padded == self._last_sent_valves and (now - self._last_sent_at) < 0.02:
+            return
+        self._last_sent_valves = list(padded)
+        self._last_sent_at = now
         msg = SolenoidCommand()
         msg.valves = self.valves_state
         self.cmd_pub.publish(msg)
@@ -55,6 +63,7 @@ class SolenoidModulePlugin(BaseModulePlugin):
         while len(self.valves) < 12:
             self.valves.append(False)
         self.node.solenoid_valves[self.name] = self.valves
+        self.publish_immediate_if_changed(require_running=False)
 
     def build_periodic_tx_frames(self, is_running: bool) -> List[Frame]:
         _ = is_running

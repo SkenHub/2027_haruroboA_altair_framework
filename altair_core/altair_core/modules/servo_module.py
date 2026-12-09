@@ -1,3 +1,4 @@
+import time
 from typing import List
 from can_msgs.msg import Frame
 from altair_interfaces.msg import ServoCommand
@@ -12,6 +13,8 @@ class ServoClient:
         self.node = node
         self.name = name
         self.angles_state = [90, 90, 90, 90, 90, 90]
+        self._last_sent_angles = None
+        self._last_sent_at = 0.0
         self.cmd_pub = node.create_publisher(ServoCommand, f"/altair/{name}/cmd", 10)
 
     def set_angles(self, angles):
@@ -23,6 +26,11 @@ class ServoClient:
         while len(padded) < 6:
             padded.append(90)
         self.angles_state = padded
+        now = time.monotonic()
+        if padded == self._last_sent_angles and (now - self._last_sent_at) < 0.02:
+            return
+        self._last_sent_angles = list(padded)
+        self._last_sent_at = now
         msg = ServoCommand()
         msg.angles = self.angles_state
         self.cmd_pub.publish(msg)
@@ -55,6 +63,7 @@ class ServoModulePlugin(BaseModulePlugin):
         while len(self.angles) < 6:
             self.angles.append(90)
         self.node.servo_angles[self.name] = self.angles
+        self.publish_immediate_if_changed(require_running=False)
 
     def build_periodic_tx_frames(self, is_running: bool) -> List[Frame]:
         _ = is_running

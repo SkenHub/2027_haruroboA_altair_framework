@@ -131,27 +131,29 @@ private:
     struct can_frame frame;
 
     while (rx_thread_running_ && rclcpp::ok()) {
+      int current_sock = -1;
       {
         std::lock_guard<std::mutex> lock(socket_mutex_);
-        if (!is_connected_ || can_socket_ < 0) {
-          // 未接続時はスリープして待機
-          socket_mutex_.unlock();
-          std::this_thread::sleep_for(100ms);
-          socket_mutex_.lock();
-          continue;
+        if (is_connected_ && can_socket_ >= 0) {
+          current_sock = can_socket_;
         }
+      }
+
+      if (current_sock < 0) {
+        std::this_thread::sleep_for(50ms);
+        continue;
       }
 
       // ソケットのポーリング設定（ブロッキングを避けるためタイムアウトを設定）
       struct timeval tv;
       tv.tv_sec = 0;
-      tv.tv_usec = 100000; // 100ms
+      tv.tv_usec = 20000; // 20ms
       
       fd_set rdfs;
       FD_ZERO(&rdfs);
-      FD_SET(can_socket_, &rdfs);
+      FD_SET(current_sock, &rdfs);
 
-      int ret = select(can_socket_ + 1, &rdfs, NULL, NULL, &tv);
+      int ret = select(current_sock + 1, &rdfs, NULL, NULL, &tv);
       if (ret < 0) {
         if (errno == EINTR) continue;
         RCLCPP_ERROR(this->get_logger(), "SocketCANの選択中にエラーが発生しました: %s", strerror(errno));
@@ -163,36 +165,40 @@ private:
         continue;
       }
 
-      // CANデータ読み取り
-      int nbytes = read(can_socket_, &frame, sizeof(struct can_frame));
-      if (nbytes < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-        RCLCPP_ERROR(this->get_logger(), "CANフレームの読み取りに失敗しました: %s", strerror(errno));
-        handle_disconnect("CANフレーム読み取りエラー");
-        continue;
+      // 受信可能な全CANフレームを一括ドレイン (O_NONBLOCK)
+      for (int iter = 0; iter < 64; ++iter) {
+        int nbytes = read(current_sock, &frame, sizeof(struct can_frame));
+        if (nbytes < 0) {
+          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            break;
+          }
+          RCLCPP_ERROR(this->get_logger(), "CANフレームの読み取りに失敗しました: %s", strerror(errno));
+          handle_disconnect("CANフレーム読み取りエラー");
+          break;
+        }
+
+        if (nbytes < (int)sizeof(struct can_frame)) {
+          RCLCPP_ERROR(this->get_logger(), "不正なサイズのCANフレームを受信しました。");
+          continue;
+        }
+
+        // ROS2メッセージへ詰め替え
+        auto rx_msg = std::make_shared<can_msgs::msg::Frame>();
+        rx_msg->header.stamp = this->now();
+        rx_msg->header.frame_id = "can0";
+        
+        rx_msg->is_extended = (frame.can_id & CAN_EFF_FLAG) != 0;
+        rx_msg->id = rx_msg->is_extended ? (frame.can_id & CAN_EFF_MASK) : (frame.can_id & CAN_SFF_MASK);
+        rx_msg->is_rtr = (frame.can_id & CAN_RTR_FLAG) != 0;
+        rx_msg->is_error = (frame.can_id & CAN_ERR_FLAG) != 0;
+        const uint8_t rx_dlc = std::min<uint8_t>(frame.can_dlc, 8);
+        rx_msg->dlc = rx_dlc;
+
+        std::copy(frame.data, frame.data + rx_dlc, rx_msg->data.begin());
+
+        // パブリッシュ
+        can_rx_pub_->publish(*rx_msg);
       }
-
-      if (nbytes < (int)sizeof(struct can_frame)) {
-        RCLCPP_ERROR(this->get_logger(), "不正なサイズのCANフレームを受信しました。");
-        continue;
-      }
-
-      // ROS2メッセージへ詰め替え
-      auto rx_msg = std::make_shared<can_msgs::msg::Frame>();
-      rx_msg->header.stamp = this->now();
-      rx_msg->header.frame_id = "can0";
-      
-      rx_msg->is_extended = (frame.can_id & CAN_EFF_FLAG) != 0;
-      rx_msg->id = rx_msg->is_extended ? (frame.can_id & CAN_EFF_MASK) : (frame.can_id & CAN_SFF_MASK);
-      rx_msg->is_rtr = (frame.can_id & CAN_RTR_FLAG) != 0;
-      rx_msg->is_error = (frame.can_id & CAN_ERR_FLAG) != 0;
-      const uint8_t rx_dlc = std::min<uint8_t>(frame.can_dlc, 8);
-      rx_msg->dlc = rx_dlc;
-
-      std::copy(frame.data, frame.data + rx_dlc, rx_msg->data.begin());
-
-      // パブリッシュ
-      can_rx_pub_->publish(*rx_msg);
     }
   }
 

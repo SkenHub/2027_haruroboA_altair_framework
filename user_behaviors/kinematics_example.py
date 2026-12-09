@@ -25,7 +25,7 @@ class BlocklyBehavior(AltairBehavior):
         
         try:
             print("--- Blocklyマクロの実行を開始します ---")
-            while True:
+            while rclpy.ok():
 
                 # 運動学計算実行
                 def _calc_kinematics():
@@ -103,12 +103,13 @@ class BlocklyBehavior(AltairBehavior):
                     self.get_module("MDD1").set_targets(target_speeds)
 
                 _calc_kinematics()
+                time.sleep(0.01)
 
             print("--- Blocklyマクロの実行が完了しました ---")
         except Exception as e:
             self.get_logger().error(f"マクロ実行中にエラーが発生しました: {str(e)}")
         finally:
-            sys.exit(0)
+            rclpy.try_shutdown()
 
 def main(args=None):
     rclpy.init(args=args)

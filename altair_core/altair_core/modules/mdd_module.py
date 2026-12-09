@@ -14,6 +14,8 @@ class MddClient:
         self.node = node
         self.name = name
         self.latest_feedback = MddFeedback()
+        self._last_sent_targets = None
+        self._last_sent_at = 0.0
 
         self.cmd_pub = node.create_publisher(MddCommand, f"/altair/{name}/cmd", 10)
         self.feedback_sub = node.create_subscription(
@@ -32,11 +34,17 @@ class MddClient:
         4つのモータの目標値を設定します。
         targets: [m1, m2, m3, m4] (floatの配列。単位はモードに応じる: rps / deg / mm)
         """
-        msg = MddCommand()
         padded = list(targets)[:4]
         while len(padded) < 4:
             padded.append(0.0)
-        msg.targets = [float(t) for t in padded]
+        vals = [float(t) for t in padded]
+        now = time.monotonic()
+        if vals == self._last_sent_targets and (now - self._last_sent_at) < 0.02:
+            return
+        self._last_sent_targets = vals
+        self._last_sent_at = now
+        msg = MddCommand()
+        msg.targets = vals
         self.cmd_pub.publish(msg)
 
     def stop(self):
@@ -87,6 +95,7 @@ class MddModulePlugin(BaseModulePlugin):
             self.targets.append(0.0)
         self.last_cmd_time = time.monotonic()
         self.node.mdd_targets[self.name] = self.targets
+        self.publish_immediate_if_changed(require_running=True)
 
     def set_targets_direct(self, targets: List[float]):
         """ModuleManager 内部 (cmd_vel 運動学変換など) から直接目標値を更新する"""
@@ -95,6 +104,7 @@ class MddModulePlugin(BaseModulePlugin):
             self.targets.append(0.0)
         self.last_cmd_time = time.monotonic()
         self.node.mdd_targets[self.name] = self.targets
+        self.publish_immediate_if_changed(require_running=True)
 
     def build_periodic_tx_frames(self, is_running: bool) -> List[Frame]:
         # 制御実行中(is_running == True)でないときは、不要なバス負荷と上書きを避けるため0x220を送信しない
@@ -155,7 +165,7 @@ class MddModulePlugin(BaseModulePlugin):
                             f"マイコン '{self.name}' ({hex(self.base_id)}) の待機状態へのリセットを検知したため、"
                             f"PC側の制御フラグを安全にリセットしました。"
                         )
-                        self.node.get_logger().warn(warn_msg)
+                        self.node.get_logger().warning(warn_msg)
                         self.node.publish_ui_log(f"[SYSTEM] {warn_msg}")
 
             self._publish_feedback()
@@ -195,3 +205,10 @@ class MddModulePlugin(BaseModulePlugin):
     @classmethod
     def create_behavior_client(cls, behavior_node, name: str, module_config: dict):
         return MddClient(behavior_node, name)
+[INFO] [1796808239.778535406] [behavior_runner]: [blockly_behavior.py] [INFO] [1796808239.777992044] [blockly_behavior_node]: BlocklyマクロBehaviorが初期化されました。
+[INFO] [1796808239.779004137] [behavior_runner]: [blockly_behavior.py] [INFO] [1796808239.778563359] [blockly_behavior_node]: 動作プログラム blockly_behavior_node が初期化されました。
+[INFO] [1796808239.779657977] [behavior_runner]: [blockly_behavior.py] [INFO] [1796808239.779169358] [blockly_behavior_node]: 周期実行ループを開始します (周波数: 500.0 Hz)...
+[INFO] [1796808285.907050244] [behavior_runner]: 動作スクリプト停止要求を受信しました。
+[INFO] [1796808285.907345709] [behavior_runner]: プロセスグループ 99240 に停止信号 (SIGINT) を送信します...
+[INFO] [1796808285.919625646] [behavior_runner]: [blockly_behavior.py] --- Blocklyマクロの実行を開始します ---
+[INFO] [1796808285.920267984] [behavior_runner]: [blockly_behavior.py] [ERROR] [1796808285.919670480] [blockly_behavior_node]: マクロ実行中にエラーが発生しました: cannot use Destroyable because destruction was requested

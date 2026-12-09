@@ -58,6 +58,8 @@ class RobomasClient:
         self.node = node
         self.name = name
         self.latest_feedback = RobomasFeedback()
+        self._last_sent_cmd = None
+        self._last_sent_at = 0.0
         self.cmd_pub = node.create_publisher(RobomasCommand, f"/altair/{name}/cmd", 10)
         self.feedback_sub = node.create_subscription(
             RobomasFeedback,
@@ -75,9 +77,16 @@ class RobomasClient:
         val = float(target)
         if not math.isfinite(val):
             val = 0.0
+        mode_str = str(mode) if mode else ""
+        sig = (val, mode_str)
+        now = time.monotonic()
+        if sig == self._last_sent_cmd and (now - self._last_sent_at) < 0.02:
+            return
+        self._last_sent_cmd = sig
+        self._last_sent_at = now
         msg = RobomasCommand()
         msg.target = val
-        msg.mode = str(mode) if mode else ""
+        msg.mode = mode_str
         msg.reset_zero = False
         self.cmd_pub.publish(msg)
 

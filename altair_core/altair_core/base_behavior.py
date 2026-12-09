@@ -467,6 +467,7 @@ class AltairBehavior(Node):
             self.get_logger().info(f"周期実行ループを開始します (周波数: {rate_hz} Hz)...")
             self._ros_executor.spin()
         except KeyboardInterrupt:
-            pass
+            rclpy.try_shutdown()
         finally:
+            self._ros_executor.shutdown()
             self.destroy_node()

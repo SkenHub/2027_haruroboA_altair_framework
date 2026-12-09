@@ -217,6 +217,12 @@ document.addEventListener("DOMContentLoaded", () => {
       case "raw_can_frame": // システム全体のCANログ用
         appendCanLog(data);
         break;
+
+      case "raw_can_frame_batch":
+        if (Array.isArray(data)) {
+          data.forEach(appendCanLog);
+        }
+        break;
     }
   }
 
@@ -3944,6 +3950,34 @@ _calc_kinematics()
 `;
   });
 
+  // controls_whileUntil のタイト無限ループによるROS2/CPU飽和を防止する自動ウェイト付与
+  if (pyGen) {
+    const origWhileGen = (pyGen.forBlock && pyGen.forBlock['controls_whileUntil']) || pyGen['controls_whileUntil'];
+    if (typeof origWhileGen === 'function') {
+      registerGenerator('controls_whileUntil', function (block, generator) {
+        let code = origWhileGen.call(this, block, generator);
+        if (!code) {
+          return code;
+        }
+        code = code.replace(/while True:/g, 'while rclpy.ok():');
+        if (code.includes('time.sleep(')) {
+          return code;
+        }
+        const usesHardware =
+          code.includes('self.get_module(') ||
+          code.includes('self.chassis.') ||
+          code.includes('self.gamepad.') ||
+          code.includes('self.can.') ||
+          code.includes('while rclpy.ok():');
+        if (!usesHardware) {
+          return code;
+        }
+        const indent = (generator && generator.INDENT) || pyGen.INDENT || '    ';
+        return code.replace(/\n$/, '') + '\n' + indent + 'time.sleep(0.01)\n';
+      });
+    }
+  }
+
   // フルPythonコードに組み立てるヘルパー
   function generatePythonCode(blocklyCode) {
     // すべての行に対して一律で 12スペース（tryブロックのインデント）を動的に付与する
@@ -3988,7 +4022,7 @@ ${indentedCode}
         except Exception as e:
             self.get_logger().error(f"マクロ実行中にエラーが発生しました: {str(e)}")
         finally:
-            sys.exit(0)
+            rclpy.try_shutdown()
 
 def main(args=None):
     rclpy.init(args=args)

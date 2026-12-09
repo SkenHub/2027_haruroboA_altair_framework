@@ -31,14 +31,13 @@ class BlocklyBehavior(AltairBehavior):
             spinservo = None
 
 
-            spinservo = 90
-            while True:
+            while rclpy.ok():
 
                 # 運動学計算実行
                 def _calc_kinematics():
                     import math
-                    vx_val = float((self.gamepad.get_axis(0) * 2000)) / 1000.0
-                    vy_val = float((self.gamepad.get_axis(1) * 2000)) / 1000.0
+                    vx_val = float((self.gamepad.get_axis(0) * 4000)) / 1000.0
+                    vy_val = float((self.gamepad.get_axis(1) * 4000)) / 1000.0
                     omega_val = float((self.gamepad.get_axis(2) * 2))
 
                     r_t = 300 / 2000.0
@@ -64,7 +63,7 @@ class BlocklyBehavior(AltairBehavior):
 
                     if "4_MECANUM" == "3_OMNI":
                         v1 = (vy_val + r_t * omega_val) * 1.0
-                        v2 = (-0.866025 * vx_val - 0.5 * vy_val + r_t * omega_val) * -1.0
+                        v2 = (-0.866025 * vx_val - 0.5 * vy_val + r_t * omega_val) * 1.0
                         v3 = (0.866025 * vx_val - 0.5 * vy_val + r_t * omega_val) * 1.0
 
                         for slot, val in [("m1", v1 * k_lf), ("m2", v2 * k_rf), ("m3", v3 * k_lr)]:
@@ -74,7 +73,7 @@ class BlocklyBehavior(AltairBehavior):
 
                     elif "4_MECANUM" == "4_OMNI":
                         v_lf = (-0.707107 * vx_val + 0.707107 * vy_val - r_t * omega_val) * 1.0
-                        v_rf = (0.707107 * vx_val + 0.707107 * vy_val + r_t * omega_val) * -1.0
+                        v_rf = (0.707107 * vx_val + 0.707107 * vy_val + r_t * omega_val) * 1.0
                         v_lr = (-0.707107 * vx_val - 0.707107 * vy_val + r_t * omega_val) * 1.0
                         v_rr = (0.707107 * vx_val - 0.707107 * vy_val - r_t * omega_val) * 1.0
 
@@ -85,7 +84,7 @@ class BlocklyBehavior(AltairBehavior):
 
                     elif "4_MECANUM" == "4_MECANUM":
                         v_lf = (vy_val - vx_val - r_t * omega_val) * 1.0
-                        v_rf = (vy_val + vx_val + r_t * omega_val) * -1.0
+                        v_rf = (vy_val + vx_val + r_t * omega_val) * 1.0
                         v_lr = (vy_val + vx_val - r_t * omega_val) * 1.0
                         v_rr = (vy_val - vx_val + r_t * omega_val) * 1.0
 
@@ -102,7 +101,7 @@ class BlocklyBehavior(AltairBehavior):
                             if slot != 'none':
                                 idx = int(slot[1]) - 1
                                 target_speeds[idx] = val
-                        for slot, val in [("m2", v_r * k_rf * -1.0), ("m4", v_r * k_rr * 1.0)]:
+                        for slot, val in [("m2", v_r * k_rf * 1.0), ("m4", v_r * k_rr * 1.0)]:
                             if slot != 'none':
                                 idx = int(slot[1]) - 1
                                 target_speeds[idx] = val
@@ -110,16 +109,18 @@ class BlocklyBehavior(AltairBehavior):
                     self.get_module("MDD1").set_targets(target_speeds)
 
                 _calc_kinematics()
+                time.sleep(0.01)
+
+            spinservo = 90
+            while rclpy.ok():
                 if self.gamepad.get_button(4):
-                    self.get_module("Servo1").set_angles([90, 90, 90, 90, 50, 90])
+                    pass
                 if self.gamepad.get_button(12) == True:
-                    self.get_module("Servo1").set_angles([90, 90, 90, 90, 90, 90])
+                    pass
                 if self.gamepad.get_button(14):
                     spinservo = (spinservo if isinstance(spinservo, Number) else 0) + 1
-                    self.get_module("Servo1").set_angles([90, 90, 90, 90, 90, spinservo])
                 if self.gamepad.get_button(15):
                     spinservo = (spinservo if isinstance(spinservo, Number) else 0) + -1
-                    self.get_module("Servo1").set_angles([90, 90, 90, 90, 90, spinservo])
 
             spinservo = (spinservo if isinstance(spinservo, Number) else 0) + 1
 
@@ -133,7 +134,7 @@ class BlocklyBehavior(AltairBehavior):
         except Exception as e:
             self.get_logger().error(f"マクロ実行中にエラーが発生しました: {str(e)}")
         finally:
-            sys.exit(0)
+            rclpy.try_shutdown()
 
 def main(args=None):
     rclpy.init(args=args)

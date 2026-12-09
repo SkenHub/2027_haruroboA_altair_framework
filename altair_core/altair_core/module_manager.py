@@ -364,7 +364,7 @@ class ModuleManager(Node):
                 f"パラメータ送信: {module['name']} M{idx+1} (ID:{hex(motor_id)}) "
                 f"P={p_gain}, I={i_gain}, D={d_gain}, 車輪={diameter_dir}"
             )
-            time.sleep(0.035)
+            time.sleep(0.025)
             self.send_keepalive_to_mdds(all_mdd_modules)
 
         # 4ch モード設定 (Base ID + 0x10 = 例: 0x210) の送信
@@ -388,7 +388,7 @@ class ModuleManager(Node):
 
         self.mdd_param_sent_at[name] = time.monotonic()
         self.get_logger().info(f"モード設定送信: {module['name']} (ID:{hex(base_id + 0x10)}) モード={modes}")
-        time.sleep(0.040)
+        time.sleep(0.025)
 
         # 起動直後のマイコンのCAN受信タイムアウト防止用として初期目標値(0)を即座に送信
         zero_frame = Frame()
@@ -458,11 +458,15 @@ class ModuleManager(Node):
                     self.send_single_mdd_params(mod, mdd_modules)
 
                 wait_start = time.monotonic()
+                last_keepalive = wait_start
                 while (time.monotonic() - wait_start) < 0.40:
                     if all(self.mdd_param_confirmed.get(m['name'], False) for m in mdd_modules):
                         break
-                    self.send_keepalive_to_mdds(mdd_modules)
-                    time.sleep(0.040)
+                    now_wait = time.monotonic()
+                    if (now_wait - last_keepalive) >= 0.040:
+                        self.send_keepalive_to_mdds(mdd_modules)
+                        last_keepalive = now_wait
+                    time.sleep(0.010)
 
                 if all(self.mdd_param_confirmed.get(m['name'], False) for m in mdd_modules):
                     break

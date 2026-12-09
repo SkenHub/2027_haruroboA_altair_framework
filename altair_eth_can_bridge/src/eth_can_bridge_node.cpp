@@ -17,6 +17,7 @@
 // POSIX ネットワークヘッダー
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
@@ -36,24 +37,33 @@ class EthCanBridgeNode : public rclcpp::Node
 {
 public:
   EthCanBridgeNode()
-  : Node("eth_can_bridge_node"), is_connected_(false), sock_(-1), manual_disconnected_(false)
+  : Node("eth_can_bridge_node"), is_connected_(false), sock_(-1), manual_disconnected_(false), wakeup_fd_(-1)
   {
     // ROS2パラメータの宣言と取得
     this->declare_parameter<std::string>("target_ip", "192.168.2.123");
     this->declare_parameter<int>("target_port", 5000);
     this->declare_parameter<std::string>("can_channel", "can1");
-    this->declare_parameter<double>("poll_interval_ms", 5.0);
+    this->declare_parameter<double>("poll_interval_ms", 2.0);
+    this->declare_parameter<double>("min_tx_interval_ms", 1.5);
+    this->declare_parameter<double>("config_id_hold_ms", 8.0);
     this->declare_parameter<double>("poll_suppress_after_tx_ms", 15.0);
     this->declare_parameter<int>("config_frame_repeat", 3);
 
     target_ip_ = this->get_parameter("target_ip").as_string();
     target_port_ = this->get_parameter("target_port").as_int();
     can_channel_ = normalize_can_channel(this->get_parameter("can_channel").as_string());
-    poll_interval_ms_ = this->get_parameter("poll_interval_ms").as_double();
+    poll_interval_ms_ = std::max(0.5, this->get_parameter("poll_interval_ms").as_double());
+    min_tx_interval_ms_ = std::max(0.5, this->get_parameter("min_tx_interval_ms").as_double());
+    config_id_hold_ms_ = std::max(1.0, this->get_parameter("config_id_hold_ms").as_double());
     poll_suppress_after_tx_ms_ = this->get_parameter("poll_suppress_after_tx_ms").as_double();
     config_frame_repeat_ = this->get_parameter("config_frame_repeat").as_int();
     if (config_frame_repeat_ < 1) {
       config_frame_repeat_ = 1;
+    }
+
+    wakeup_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeup_fd_ < 0) {
+      RCLCPP_WARN(this->get_logger(), "eventfd の作成に失敗しました: %s", strerror(errno));
     }
 
     RCLCPP_INFO(this->get_logger(), "Altair Ethernet-CAN Bridge ノードを初期化しています...");
@@ -100,11 +110,16 @@ public:
     }
 
     io_thread_running_ = false;
+    notify_io_thread();
     if (io_thread_.joinable()) {
       io_thread_.join();
     }
 
     close_socket();
+    if (wakeup_fd_ >= 0) {
+      close(wakeup_fd_);
+      wakeup_fd_ = -1;
+    }
   }
 
 private:
@@ -182,6 +197,15 @@ private:
     return d;
   }
 
+  void notify_io_thread()
+  {
+    if (wakeup_fd_ >= 0) {
+      uint64_t one = 1;
+      ssize_t ignored = write(wakeup_fd_, &one, sizeof(one));
+      (void)ignored;
+    }
+  }
+
   // --- 1. ROS2トピック ➔ 送信キュー登録 (TX) ---
   void handle_can_tx_callback(const can_msgs::msg::Frame::SharedPtr msg)
   {
@@ -211,7 +235,7 @@ private:
 
     std::string active_ch;
     {
-      std::lock_guard<std::mutex> lock(socket_mutex_);
+      std::lock_guard<std::mutex> lock(channel_mutex_);
       active_ch = can_channel_;
     }
 
@@ -277,45 +301,203 @@ private:
     item.send_can2 = send_can2;
     item.is_config_frame = !is_ext && is_config_can_id(static_cast<uint16_t>(raw_id));
 
-    std::lock_guard<std::mutex> lock(tx_queue_mutex_);
-    if (item.is_config_frame) {
-      // 同一CAN ID・同一チャンネルの古い設定フレームがキューに残っていれば削除して滞留・洪水化を防ぐ
-      tx_queue_.erase(
-        std::remove_if(tx_queue_.begin(), tx_queue_.end(),
-          [&](const PendingTxItem& existing) {
-            return existing.is_config_frame &&
-                   existing.can_id == item.can_id &&
-                   existing.send_can1 == item.send_can1 &&
-                   existing.send_can2 == item.send_can2;
-          }),
-        tx_queue_.end());
+    bool should_wake = false;
+    {
+      std::lock_guard<std::mutex> lock(tx_queue_mutex_);
+      if (item.is_config_frame) {
+        // 同一CAN ID・同一チャンネルの古い設定フレームがキューに残っていれば削除して滞留・洪水化を防ぐ
+        tx_queue_.erase(
+          std::remove_if(tx_queue_.begin(), tx_queue_.end(),
+            [&](const PendingTxItem& existing) {
+              return existing.is_config_frame &&
+                     existing.can_id == item.can_id &&
+                     existing.send_can1 == item.send_can1 &&
+                     existing.send_can2 == item.send_can2;
+            }),
+          tx_queue_.end());
 
-      // 設定フレーム (0x200..0x203, 0x210) はSTM32側の1msタイマーで確実に拾わせるため複数回キューに積む
-      for (int r = 0; r < config_frame_repeat_; ++r) {
-        tx_queue_.push_back(item);
-      }
-    } else {
-      // 周期制御フレーム (0x220, 0x100, 0x300等) は同一CAN ID・同一チャンネルの未送信フレームがあれば最新値で上書きして遅延蓄積を防ぐ
-      for (auto & existing : tx_queue_) {
-        if (!existing.is_config_frame &&
-            existing.can_id == item.can_id &&
-            existing.send_can1 == item.send_can1 &&
-            existing.send_can2 == item.send_can2) {
-          std::memcpy(existing.payload, item.payload, sizeof(item.payload));
-          return;
+        // 設定フレーム (0x200..0x203, 0x210) はSTM32側の1msタイマーで確実に拾わせるため複数回キューに積む
+        for (int r = 0; r < config_frame_repeat_; ++r) {
+          tx_queue_.push_back(item);
         }
-      }
-      // キュー上限を超えている場合は古い非設定フレームを破棄
-      if (tx_queue_.size() >= 64) {
-        for (auto it = tx_queue_.begin(); it != tx_queue_.end(); ++it) {
-          if (!it->is_config_frame) {
-            tx_queue_.erase(it);
-            break;
+        should_wake = true;
+      } else {
+        // 周期制御フレーム (0x220, 0x100, 0x300等) は同一CAN ID・同一チャンネルの未送信フレームがあれば最新値で上書きして遅延蓄積を防ぐ
+        for (auto & existing : tx_queue_) {
+          if (!existing.is_config_frame &&
+              existing.can_id == item.can_id &&
+              existing.send_can1 == item.send_can1 &&
+              existing.send_can2 == item.send_can2) {
+            std::memcpy(existing.payload, item.payload, sizeof(item.payload));
+            existing.payload_len = item.payload_len;
+            return;
           }
         }
+        // キュー上限を超えている場合は古い非設定フレームを破棄
+        if (tx_queue_.size() >= 64) {
+          for (auto it = tx_queue_.begin(); it != tx_queue_.end(); ++it) {
+            if (!it->is_config_frame) {
+              tx_queue_.erase(it);
+              break;
+            }
+          }
+        }
+        tx_queue_.push_back(item);
+        should_wake = true;
       }
-      tx_queue_.push_back(item);
     }
+    if (should_wake) {
+      notify_io_thread();
+    }
+  }
+
+  void process_rx_packet(
+    const uint8_t* rx_buffer,
+    const std::string& active_ch,
+    uint32_t (&last_rx_id)[2],
+    uint8_t (&last_rx_data)[2][8],
+    std::chrono::steady_clock::time_point& last_rx_publish_time0,
+    std::chrono::steady_clock::time_point& last_rx_publish_time1)
+  {
+    auto now_steady = std::chrono::steady_clock::now();
+
+    // 0. STM32 CAN1/CAN2 ハードウェア診断ブロック (offset 23..39, 43..59) の解析
+    CanHwDiag diag1 = parse_can_debug(rx_buffer, 23);
+    CanHwDiag diag2 = parse_can_debug(rx_buffer, 43);
+    {
+      std::lock_guard<std::mutex> lock(socket_mutex_);
+      hw_diag_can1_ = diag1;
+      hw_diag_can2_ = diag2;
+    }
+    if ((active_ch == "can1" || active_ch == "both") && diag1.boff) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 3000,
+        "[HW DIAG] CAN1 が Bus-Off 状態です (BOFF=1, TEC=%u, REC=%u, LEC=%u)。CAN2への切り替えを推奨します。",
+        diag1.tec, diag1.rec, diag1.lec);
+    }
+    if ((active_ch == "can2" || active_ch == "both") && diag2.boff) {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 3000,
+        "[HW DIAG] CAN2 が Bus-Off 状態です (BOFF=1, TEC=%u, REC=%u, LEC=%u)。",
+        diag2.tec, diag2.rec, diag2.lec);
+    }
+
+    // モジュール単位で CAN1 / CAN2 を個別に割り当てた場合でもフィードバックを受信できるよう、
+    // 60B パケットに含まれる CAN1 (0..9) と CAN2 (10..19) の両方を常に確認する
+    // 1. CAN1 受信フレームの復元 (オフセット 0..9 + 拡張ID 20..22)
+    {
+      bool can1_ext = (rx_buffer[20] & 0x80) != 0;
+      uint32_t can1_id = can1_ext
+        ? ((static_cast<uint32_t>(rx_buffer[20] & 0x1F) << 24) |
+           (static_cast<uint32_t>(rx_buffer[21]) << 16) |
+           (static_cast<uint32_t>(rx_buffer[22]) << 8) |
+           static_cast<uint32_t>(rx_buffer[1]))
+        : static_cast<uint32_t>(
+            ((static_cast<uint16_t>(rx_buffer[0]) << 8) | rx_buffer[1]) & 0x7FF);
+      if (can1_id != 0 || can1_ext) {
+        bool changed = (can1_id != last_rx_id[0]) ||
+          (std::memcmp(rx_buffer + 2, last_rx_data[0], 8) != 0);
+        double elapsed_ms = std::chrono::duration<double, std::milli>(
+          now_steady - last_rx_publish_time0).count();
+        // LANtoCANは新規CANフレーム未着時も前回の can1_r_data を返し続けるため、
+        // 内容変化時または最大10ms周期でパブリッシュする
+        if (changed || elapsed_ms >= 9.0) {
+          last_rx_id[0] = can1_id;
+          std::memcpy(last_rx_data[0], rx_buffer + 2, 8);
+          last_rx_publish_time0 = now_steady;
+
+          auto frame_msg = std::make_shared<can_msgs::msg::Frame>();
+          frame_msg->header.stamp = this->now();
+          frame_msg->header.frame_id = "can1";
+          frame_msg->id = can1_id;
+          frame_msg->is_extended = can1_ext;
+          frame_msg->is_rtr = false;
+          frame_msg->is_error = false;
+          frame_msg->dlc = 8;
+          std::copy(rx_buffer + 2, rx_buffer + 10, frame_msg->data.begin());
+
+          can_rx_pub_->publish(*frame_msg);
+        }
+      }
+    }
+
+    // 2. CAN2 受信フレームの復元 (オフセット 10..19 + 拡張ID 40..42)
+    {
+      bool can2_ext = (rx_buffer[40] & 0x80) != 0;
+      uint32_t can2_id = can2_ext
+        ? ((static_cast<uint32_t>(rx_buffer[40] & 0x1F) << 24) |
+           (static_cast<uint32_t>(rx_buffer[41]) << 16) |
+           (static_cast<uint32_t>(rx_buffer[42]) << 8) |
+           static_cast<uint32_t>(rx_buffer[11]))
+        : static_cast<uint32_t>(
+            ((static_cast<uint16_t>(rx_buffer[10]) << 8) | rx_buffer[11]) & 0x7FF);
+      if (can2_id != 0 || can2_ext) {
+        bool changed = (can2_id != last_rx_id[1]) ||
+          (std::memcmp(rx_buffer + 12, last_rx_data[1], 8) != 0);
+        double elapsed_ms = std::chrono::duration<double, std::milli>(
+          now_steady - last_rx_publish_time1).count();
+        if (changed || elapsed_ms >= 9.0) {
+          last_rx_id[1] = can2_id;
+          std::memcpy(last_rx_data[1], rx_buffer + 12, 8);
+          last_rx_publish_time1 = now_steady;
+
+          auto frame_msg = std::make_shared<can_msgs::msg::Frame>();
+          frame_msg->header.stamp = this->now();
+          frame_msg->header.frame_id = "can2";
+          frame_msg->id = can2_id;
+          frame_msg->is_extended = can2_ext;
+          frame_msg->is_rtr = false;
+          frame_msg->is_error = false;
+          frame_msg->dlc = 8;
+          std::copy(rx_buffer + 12, rx_buffer + 20, frame_msg->data.begin());
+
+          can_rx_pub_->publish(*frame_msg);
+        }
+      }
+    }
+  }
+
+  long compute_next_wait_us(
+    std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point last_wire_send_time,
+    std::chrono::steady_clock::time_point last_config_tx_time,
+    bool has_last_sent_config_id,
+    uint16_t last_sent_config_id)
+  {
+    auto min_tx_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(min_tx_interval_ms_));
+    auto poll_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(poll_interval_ms_));
+    auto suppress_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(poll_suppress_after_tx_ms_));
+    auto hold_dur = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(config_id_hold_ms_));
+
+    auto deadline = last_wire_send_time + min_tx_dur;
+    {
+      std::lock_guard<std::mutex> lock(tx_queue_mutex_);
+      if (!tx_queue_.empty()) {
+        const PendingTxItem& front = tx_queue_.front();
+        if (front.is_config_frame && has_last_sent_config_id && (last_sent_config_id != front.can_id)) {
+          auto hold_deadline = last_config_tx_time + hold_dur;
+          if (hold_deadline > deadline) {
+            deadline = hold_deadline;
+          }
+        }
+      } else {
+        deadline = last_wire_send_time + poll_dur;
+        auto suppress_deadline = last_config_tx_time + suppress_dur;
+        if (suppress_deadline > deadline) {
+          deadline = suppress_deadline;
+        }
+      }
+    }
+
+    auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+    if (wait_us < 0) {
+      return 0;
+    }
+    return std::min<long>(static_cast<long>(wait_us), 50000L);
   }
 
   // --- 2. Ethernet-CAN 送受信統合スレッド ---
@@ -324,7 +506,8 @@ private:
   //    PC側から定期的に20Bパケット(送信データまたはゼロ埋めpoll)を送らないと次の受信パケットが返らない。
   // 2) STM32の main() ループは約0.1msで回る一方、CAN送信処理 interrupt() は1ms周期タイマーで動作し、
   //    単一バッファ eth_recv_data の先頭20Bのみを参照する。
-  //    そのため、異なる設定IDへ切り替える際は最低8.0msホールドし、設定フレーム送信直後は15.0ms間ゼロpollを抑制する。
+  //    そのため、送信間隔は min_tx_interval_ms_ (既定1.5ms > 1msタイマー) を確保し、
+  //    異なる設定IDへ切り替える際は config_id_hold_ms_ (既定8.0ms)、設定フレーム直後はゼロpollを抑制する。
   void io_thread_loop()
   {
     constexpr size_t ANALYZER_RX_SIZE = 60;
@@ -344,12 +527,15 @@ private:
 
     while (io_thread_running_ && rclcpp::ok()) {
       int current_sock = -1;
-      std::string active_ch;
       {
         std::lock_guard<std::mutex> lock(socket_mutex_);
         if (is_connected_ && sock_ >= 0) {
           current_sock = sock_;
         }
+      }
+      std::string active_ch;
+      {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
         active_ch = can_channel_;
       }
 
@@ -358,20 +544,31 @@ private:
         last_rx_id[0] = 0;
         last_rx_id[1] = 0;
         has_last_sent_config_id = false;
-        std::this_thread::sleep_for(50ms);
+        std::this_thread::sleep_for(20ms);
         continue;
       }
 
-      // 1ms刻みでソケット受信を監視しつつ、送信タイミングを制御する
+      auto now_before_wait = std::chrono::steady_clock::now();
+      long wait_us = compute_next_wait_us(
+        now_before_wait, last_wire_send_time, last_config_tx_time,
+        has_last_sent_config_id, last_sent_config_id);
+
       fd_set read_fds;
       FD_ZERO(&read_fds);
       FD_SET(current_sock, &read_fds);
+      int max_fd = current_sock;
+      if (wakeup_fd_ >= 0) {
+        FD_SET(wakeup_fd_, &read_fds);
+        if (wakeup_fd_ > max_fd) {
+          max_fd = wakeup_fd_;
+        }
+      }
 
       struct timeval tv;
       tv.tv_sec = 0;
-      tv.tv_usec = 1000; // 1ms
+      tv.tv_usec = wait_us;
 
-      int ret = select(current_sock + 1, &read_fds, nullptr, nullptr, &tv);
+      int ret = select(max_fd + 1, &read_fds, nullptr, nullptr, &tv);
       if (ret < 0) {
         if (errno == EINTR) {
           continue;
@@ -382,126 +579,53 @@ private:
         continue;
       }
 
-      if (ret > 0 && FD_ISSET(current_sock, &read_fds)) {
-        ssize_t bytes_read = recv(
-          current_sock,
-          rx_buffer + buffer_filled,
-          ANALYZER_RX_SIZE - buffer_filled,
-          0);
+      if (ret > 0 && wakeup_fd_ >= 0 && FD_ISSET(wakeup_fd_, &read_fds)) {
+        uint64_t drain_val = 0;
+        while (read(wakeup_fd_, &drain_val, sizeof(drain_val)) > 0) {}
+      }
 
-        if (bytes_read <= 0) {
-          if (bytes_read < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-            // 読み取り待機継続
-          } else {
+      if (ret > 0 && FD_ISSET(current_sock, &read_fds)) {
+        bool disconnected = false;
+        for (int packet_iter = 0; packet_iter < 32; ++packet_iter) {
+          ssize_t bytes_read = recv(
+            current_sock,
+            rx_buffer + buffer_filled,
+            ANALYZER_RX_SIZE - buffer_filled,
+            MSG_DONTWAIT);
+
+          if (bytes_read < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+              break;
+            }
+            RCLCPP_WARN(this->get_logger(), "TCP受信エラーにより切断を検知しました: %s", strerror(errno));
+            handle_disconnect("相手先による切断検知");
+            buffer_filled = 0;
+            disconnected = true;
+            break;
+          }
+          if (bytes_read == 0) {
             RCLCPP_WARN(this->get_logger(), "TCP接続がリモートによって切断されました。");
             handle_disconnect("相手先による切断検知");
             buffer_filled = 0;
-            continue;
+            disconnected = true;
+            break;
           }
-        } else {
-          buffer_filled += static_cast<size_t>(bytes_read);
 
-          // 60バイト揃ったらパースしてROS2トピックへパブリッシュ
+          buffer_filled += static_cast<size_t>(bytes_read);
           if (buffer_filled >= ANALYZER_RX_SIZE) {
             buffer_filled = 0;
-            auto now_steady = std::chrono::steady_clock::now();
-
-            // 0. STM32 CAN1/CAN2 ハードウェア診断ブロック (offset 23..39, 43..59) の解析
-            CanHwDiag diag1 = parse_can_debug(rx_buffer, 23);
-            CanHwDiag diag2 = parse_can_debug(rx_buffer, 43);
-            {
-              std::lock_guard<std::mutex> lock(socket_mutex_);
-              hw_diag_can1_ = diag1;
-              hw_diag_can2_ = diag2;
-            }
-            if ((active_ch == "can1" || active_ch == "both") && diag1.boff) {
-              RCLCPP_WARN_THROTTLE(
-                this->get_logger(), *this->get_clock(), 3000,
-                "[HW DIAG] CAN1 が Bus-Off 状態です (BOFF=1, TEC=%u, REC=%u, LEC=%u)。CAN2への切り替えを推奨します。",
-                diag1.tec, diag1.rec, diag1.lec);
-            }
-            if ((active_ch == "can2" || active_ch == "both") && diag2.boff) {
-              RCLCPP_WARN_THROTTLE(
-                this->get_logger(), *this->get_clock(), 3000,
-                "[HW DIAG] CAN2 が Bus-Off 状態です (BOFF=1, TEC=%u, REC=%u, LEC=%u)。",
-                diag2.tec, diag2.rec, diag2.lec);
-            }
-
-            // モジュール単位で CAN1 / CAN2 を個別に割り当てた場合でもフィードバックを受信できるよう、
-            // 60B パケットに含まれる CAN1 (0..9) と CAN2 (10..19) の両方を常に確認する
-            // 1. CAN1 受信フレームの復元 (オフセット 0..9 + 拡張ID 20..22)
-            {
-              bool can1_ext = (rx_buffer[20] & 0x80) != 0;
-              uint32_t can1_id = can1_ext
-                ? ((static_cast<uint32_t>(rx_buffer[20] & 0x1F) << 24) |
-                   (static_cast<uint32_t>(rx_buffer[21]) << 16) |
-                   (static_cast<uint32_t>(rx_buffer[22]) << 8) |
-                   static_cast<uint32_t>(rx_buffer[1]))
-                : static_cast<uint32_t>(
-                    ((static_cast<uint16_t>(rx_buffer[0]) << 8) | rx_buffer[1]) & 0x7FF);
-              if (can1_id != 0 || can1_ext) {
-                bool changed = (can1_id != last_rx_id[0]) ||
-                  (std::memcmp(rx_buffer + 2, last_rx_data[0], 8) != 0);
-                double elapsed_ms = std::chrono::duration<double, std::milli>(
-                  now_steady - last_rx_publish_time0).count();
-                // LANtoCANは新規CANフレーム未着時も前回の can1_r_data を返し続けるため、
-                // 内容変化時または最大10ms周期でパブリッシュする
-                if (changed || elapsed_ms >= 9.0) {
-                  last_rx_id[0] = can1_id;
-                  std::memcpy(last_rx_data[0], rx_buffer + 2, 8);
-                  last_rx_publish_time0 = now_steady;
-
-                  auto frame_msg = std::make_shared<can_msgs::msg::Frame>();
-                  frame_msg->header.stamp = this->now();
-                  frame_msg->header.frame_id = "can1";
-                  frame_msg->id = can1_id;
-                  frame_msg->is_extended = can1_ext;
-                  frame_msg->is_rtr = false;
-                  frame_msg->is_error = false;
-                  frame_msg->dlc = 8;
-                  std::copy(rx_buffer + 2, rx_buffer + 10, frame_msg->data.begin());
-
-                  can_rx_pub_->publish(*frame_msg);
-                }
-              }
-            }
-
-            // 2. CAN2 受信フレームの復元 (オフセット 10..19 + 拡張ID 40..42)
-            {
-              bool can2_ext = (rx_buffer[40] & 0x80) != 0;
-              uint32_t can2_id = can2_ext
-                ? ((static_cast<uint32_t>(rx_buffer[40] & 0x1F) << 24) |
-                   (static_cast<uint32_t>(rx_buffer[41]) << 16) |
-                   (static_cast<uint32_t>(rx_buffer[42]) << 8) |
-                   static_cast<uint32_t>(rx_buffer[11]))
-                : static_cast<uint32_t>(
-                    ((static_cast<uint16_t>(rx_buffer[10]) << 8) | rx_buffer[11]) & 0x7FF);
-              if (can2_id != 0 || can2_ext) {
-                bool changed = (can2_id != last_rx_id[1]) ||
-                  (std::memcmp(rx_buffer + 12, last_rx_data[1], 8) != 0);
-                double elapsed_ms = std::chrono::duration<double, std::milli>(
-                  now_steady - last_rx_publish_time1).count();
-                if (changed || elapsed_ms >= 9.0) {
-                  last_rx_id[1] = can2_id;
-                  std::memcpy(last_rx_data[1], rx_buffer + 12, 8);
-                  last_rx_publish_time1 = now_steady;
-
-                  auto frame_msg = std::make_shared<can_msgs::msg::Frame>();
-                  frame_msg->header.stamp = this->now();
-                  frame_msg->header.frame_id = "can2";
-                  frame_msg->id = can2_id;
-                  frame_msg->is_extended = can2_ext;
-                  frame_msg->is_rtr = false;
-                  frame_msg->is_error = false;
-                  frame_msg->dlc = 8;
-                  std::copy(rx_buffer + 12, rx_buffer + 20, frame_msg->data.begin());
-
-                  can_rx_pub_->publish(*frame_msg);
-                }
-              }
-            }
+            process_rx_packet(
+              rx_buffer, active_ch, last_rx_id, last_rx_data,
+              last_rx_publish_time0, last_rx_publish_time1);
           }
         }
+        if (disconnected) {
+          continue;
+        }
+#ifdef TCP_QUICKACK
+        int qack = 1;
+        setsockopt(current_sock, IPPROTO_TCP, TCP_QUICKACK, reinterpret_cast<char*>(&qack), sizeof(int));
+#endif
       }
 
       // --- 送信 (またはRXトリガー用poll) 判定 ---
@@ -511,8 +635,8 @@ private:
       double since_config_tx_ms = std::chrono::duration<double, std::milli>(
         now - last_config_tx_time).count();
 
-      // STM32の1msタイマー割り込みが確実に前回の eth_recv_data を処理できるよう、最低2.0msの間隔を空ける
-      if (since_last_send_ms < 2.0) {
+      // STM32の1msタイマー割り込みが確実に前回の eth_recv_data を処理できるよう min_tx_interval_ms_ を空ける
+      if (since_last_send_ms < min_tx_interval_ms_) {
         continue;
       }
 
@@ -525,21 +649,56 @@ private:
         std::lock_guard<std::mutex> lock(tx_queue_mutex_);
         if (!tx_queue_.empty()) {
           const PendingTxItem& front = tx_queue_.front();
-          // 異なる設定CAN IDへ切り替える際は、前回の設定IDがSTM32で確実に送信完了するよう最低8.0ms保持する
+          // 異なる設定CAN IDへ切り替える際は、前回の設定IDがSTM32で確実に送信完了するよう config_id_hold_ms_ 保持する
           bool id_switch_hold = front.is_config_frame &&
             has_last_sent_config_id &&
             (last_sent_config_id != front.can_id) &&
-            (since_config_tx_ms < 8.0);
+            (since_config_tx_ms < config_id_hold_ms_);
 
           if (!id_switch_hold) {
             PendingTxItem item = tx_queue_.front();
             tx_queue_.pop_front();
             item_payload_len = (item.payload_len == 30) ? 30 : ANALYZER_TX_SIZE;
             std::memcpy(tx_payload, item.payload, item_payload_len);
+            if (item_payload_len < 30) {
+              std::memset(tx_payload + item_payload_len, 0, 30 - item_payload_len);
+            }
             is_config_tx = item.is_config_frame;
             if (item.is_config_frame) {
               has_last_sent_config_id = true;
-              last_sent_config_id = item.can_id;
+              last_sent_config_id = static_cast<uint16_t>(item.can_id);
+            }
+
+            // CAN1単体とCAN2単体の通常フレームが両方キューにあれば1パケットに結合して送信
+            if (!item.is_config_frame && (item.send_can1 != item.send_can2)) {
+              bool want_can1 = !item.send_can1;
+              bool want_can2 = !item.send_can2;
+              for (auto it = tx_queue_.begin(); it != tx_queue_.end(); ++it) {
+                if (!it->is_config_frame &&
+                    it->send_can1 == want_can1 &&
+                    it->send_can2 == want_can2)
+                {
+                  if (want_can1) {
+                    std::memcpy(tx_payload, it->payload, 10);
+                    if (it->is_extended) {
+                      tx_payload[20] = 0xEE;
+                      tx_payload[21] |= it->payload[21];
+                      std::memcpy(tx_payload + 22, it->payload + 22, 4);
+                      item_payload_len = 30;
+                    }
+                  } else {
+                    std::memcpy(tx_payload + 10, it->payload + 10, 10);
+                    if (it->is_extended) {
+                      tx_payload[20] = 0xEE;
+                      tx_payload[21] |= it->payload[21];
+                      std::memcpy(tx_payload + 26, it->payload + 26, 4);
+                      item_payload_len = 30;
+                    }
+                  }
+                  tx_queue_.erase(it);
+                  break;
+                }
+              }
             }
             should_send_wire = true;
           }
@@ -548,7 +707,7 @@ private:
 
       if (!should_send_wire) {
         // 設定フレーム送信直後はSTM32の eth_recv_data をゼロで上書きしないよう poll を抑制し、
-        // 通常時 (周期制御フレーム送信中を含む) は poll_interval_ms_ 周期で 20B ゼロパケットを送信して 5ms CAN RX を継続させる
+        // 通常時 (周期制御フレーム送信中を含む) は poll_interval_ms_ 周期で 20B ゼロパケットを送信して CAN RX を継続させる
         if (since_last_send_ms >= poll_interval_ms_ &&
             since_config_tx_ms >= poll_suppress_after_tx_ms_)
         {
@@ -588,27 +747,37 @@ private:
   // --- 3. ソケット接続処理 ---
   bool trigger_connect(const std::string& ip, int port)
   {
-    std::lock_guard<std::mutex> lock(socket_mutex_);
-    close_socket_nolock();
+    std::lock_guard<std::mutex> conn_lock(connect_mutex_);
+    close_socket();
 
     {
       std::lock_guard<std::mutex> qlock(tx_queue_mutex_);
       tx_queue_.clear();
     }
 
+    std::string active_ch;
+    {
+      std::lock_guard<std::mutex> lock(channel_mutex_);
+      active_ch = can_channel_;
+    }
+
     RCLCPP_INFO(this->get_logger(), "Ethernet-CAN 基板へ接続を試みています... (%s:%d [%s])",
-      ip.c_str(), port, format_channel_label(can_channel_).c_str());
+      ip.c_str(), port, format_channel_label(active_ch).c_str());
 
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) {
+      std::lock_guard<std::mutex> lock(socket_mutex_);
       last_error_ = "ソケット生成に失敗しました: " + std::string(strerror(errno));
       RCLCPP_ERROR(this->get_logger(), "%s", last_error_.c_str());
       return false;
     }
 
-    // TCP_NODELAY (Nagleアルゴリズム無効化) の設定
+    // TCP_NODELAY (Nagleアルゴリズム無効化) と TCP_QUICKACK の設定
     int flag = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<char*>(&flag), sizeof(int));
+#ifdef TCP_QUICKACK
+    setsockopt(s, IPPROTO_TCP, TCP_QUICKACK, reinterpret_cast<char*>(&flag), sizeof(int));
+#endif
 
     // 送受信タイムアウトの設定 (1秒)
     struct timeval timeout;
@@ -623,6 +792,7 @@ private:
     serv_addr.sin_port = htons(port);
 
     if (inet_pton(AF_INET, ip.c_str(), &serv_addr.sin_addr) <= 0) {
+      std::lock_guard<std::mutex> lock(socket_mutex_);
       last_error_ = "不正なIPアドレス形式です: " + ip;
       RCLCPP_ERROR(this->get_logger(), "%s", last_error_.c_str());
       close(s);
@@ -630,21 +800,26 @@ private:
     }
 
     if (connect(s, reinterpret_cast<struct sockaddr*>(&serv_addr), sizeof(serv_addr)) < 0) {
+      std::lock_guard<std::mutex> lock(socket_mutex_);
       last_error_ = "接続に失敗しました: " + std::string(strerror(errno));
       RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000, "%s", last_error_.c_str());
       close(s);
       return false;
     }
 
-    sock_ = s;
-    is_connected_ = true;
-    manual_disconnected_ = false;
-    target_ip_ = ip;
-    target_port_ = port;
-    last_error_ = "";
+    {
+      std::lock_guard<std::mutex> lock(socket_mutex_);
+      sock_ = s;
+      is_connected_ = true;
+      manual_disconnected_ = false;
+      target_ip_ = ip;
+      target_port_ = port;
+      last_error_ = "";
+    }
+    notify_io_thread();
 
     RCLCPP_INFO(this->get_logger(), "Ethernet-CAN 基板 (%s:%d [%s]) へのTCP接続が完了しました！",
-      ip.c_str(), port, format_channel_label(can_channel_).c_str());
+      ip.c_str(), port, format_channel_label(active_ch).c_str());
     return true;
   }
 
@@ -693,20 +868,25 @@ private:
   void publish_status()
   {
     auto status_msg = altair_interfaces::msg::CanStatus();
+    std::string active_ch;
+    {
+      std::lock_guard<std::mutex> clock(channel_mutex_);
+      active_ch = can_channel_;
+    }
     {
       std::lock_guard<std::mutex> lock(socket_mutex_);
       status_msg.is_connected = is_connected_;
       status_msg.active_port = target_ip_ + ":" + std::to_string(target_port_) +
-        " [" + format_channel_label(can_channel_) + "]";
+        " [" + format_channel_label(active_ch) + "]";
       status_msg.bitrate = 1000000;
 
       std::string diag_err = last_error_;
       if (is_connected_) {
-        if ((can_channel_ == "can1" || can_channel_ == "both") && hw_diag_can1_.boff) {
+        if ((active_ch == "can1" || active_ch == "both") && hw_diag_can1_.boff) {
           diag_err = "CAN1 ハードウェア Bus-Off 検知 (BOFF=1, TEC=" +
             std::to_string(hw_diag_can1_.tec) + ", LEC=" + std::to_string(hw_diag_can1_.lec) +
             ") - CAN2への切り替えを推奨";
-        } else if ((can_channel_ == "can2" || can_channel_ == "both") && hw_diag_can2_.boff) {
+        } else if ((active_ch == "can2" || active_ch == "both") && hw_diag_can2_.boff) {
           diag_err = "CAN2 ハードウェア Bus-Off 検知 (BOFF=1, TEC=" +
             std::to_string(hw_diag_can2_.tec) + ", LEC=" + std::to_string(hw_diag_can2_.lec) + ")";
         }
@@ -763,7 +943,7 @@ private:
     if (request->target_ip == "__CHANNEL_ONLY__") {
       std::string ch = normalize_can_channel(request->can_channel);
       {
-        std::lock_guard<std::mutex> lock(socket_mutex_);
+        std::lock_guard<std::mutex> lock(channel_mutex_);
         can_channel_ = ch;
       }
       {
@@ -778,19 +958,23 @@ private:
       return;
     }
 
-    if (!request->can_channel.empty()) {
-      std::lock_guard<std::mutex> lock(socket_mutex_);
-      can_channel_ = normalize_can_channel(request->can_channel);
+    std::string active_ch;
+    {
+      std::lock_guard<std::mutex> lock(channel_mutex_);
+      if (!request->can_channel.empty()) {
+        can_channel_ = normalize_can_channel(request->can_channel);
+      }
+      active_ch = can_channel_;
     }
 
     RCLCPP_INFO(this->get_logger(), "設定変更リクエストを受信しました: %s:%d [%s]",
-      request->target_ip.c_str(), request->target_port, format_channel_label(can_channel_).c_str());
+      request->target_ip.c_str(), request->target_port, format_channel_label(active_ch).c_str());
     bool ok = trigger_connect(request->target_ip, request->target_port);
     publish_status();
     response->success = ok;
     response->message = ok
       ? ("Ethernet-CAN (" + request->target_ip + ":" + std::to_string(request->target_port) +
-         " [" + format_channel_label(can_channel_) + "]) に接続しました。")
+         " [" + format_channel_label(active_ch) + "]) に接続しました。")
       : last_error_;
   }
 
@@ -798,11 +982,16 @@ private:
   std::atomic<bool> is_connected_;
   int sock_;
   bool manual_disconnected_;
+  int wakeup_fd_;
   std::mutex socket_mutex_;
+  std::mutex channel_mutex_;
+  std::mutex connect_mutex_;
   std::string target_ip_;
   int target_port_;
   std::string can_channel_;
   double poll_interval_ms_;
+  double min_tx_interval_ms_;
+  double config_id_hold_ms_;
   double poll_suppress_after_tx_ms_;
   int config_frame_repeat_;
   std::string last_error_;

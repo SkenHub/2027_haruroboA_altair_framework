@@ -1,3 +1,4 @@
+import time
 from typing import Dict, List, Type
 from can_msgs.msg import Frame
 
@@ -36,6 +37,8 @@ class BaseModulePlugin:
         self.can_channel: str = self.normalize_can_channel(module_config.get("can_channel", ""))
         self._subscriptions = []
         self._publishers = []
+        self._last_immediate_tx_at: float = 0.0
+        self._last_immediate_sig = None
 
     @staticmethod
     def normalize_can_channel(ch) -> str:
@@ -84,6 +87,33 @@ class BaseModulePlugin:
             self.node.destroy_publisher(pub)
         self._subscriptions.clear()
         self._publishers.clear()
+
+    def publish_immediate_if_changed(self, require_running: bool = False, min_interval_sec: float = 0.002):
+        """
+        コマンド受信時に値が変化していれば、100Hzタイマーを待たずに即時CAN送信する。
+        連続呼び出しによるバス飽和を防ぐため min_interval_sec で送信間隔を制限する。
+        """
+        if getattr(self.node, "is_sending_params", False) or getattr(self.node, "emergency_stopped", False):
+            return
+        if require_running and not getattr(self.node, "is_running", False):
+            return
+
+        now = time.monotonic()
+        if (now - self._last_immediate_tx_at) < min_interval_sec:
+            return
+
+        frames = self.build_periodic_tx_frames(True)
+        if not frames:
+            return
+
+        sig = tuple((f.id, f.dlc, bytes(f.data[:f.dlc])) for f in frames)
+        if sig == self._last_immediate_sig:
+            return
+
+        self._last_immediate_sig = sig
+        self._last_immediate_tx_at = now
+        for frame in frames:
+            self.node.can_tx_pub.publish(frame)
 
     def build_init_frames(self) -> List[Frame]:
         """

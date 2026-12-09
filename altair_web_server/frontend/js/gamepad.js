@@ -9,6 +9,9 @@ document.addEventListener("DOMContentLoaded", () => {
     gamepadIdx: null,
     intervalId: null,
     prevButtons: [],
+    lastSentPayload: "",
+    lastSentTime: 0,
+    lastUiUpdateTime: 0,
     axesCount: 4,
     buttonsCount: 16
   };
@@ -45,7 +48,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (dashDisconnected) dashDisconnected.style.display = "none";
     if (dashConnected) dashConnected.style.display = "flex";
 
-    // 周期（20Hz = 50ms）で WebSocket 送信＆モニター描画を行うタイマーを開始
+    // 周期（~66Hz = 15ms）で WebSocket 送信＆モニター描画を行うタイマーを開始
     startGamepadPolling();
   });
 
@@ -148,7 +151,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (dashDisconnected) dashDisconnected.style.display = "none";
     if (dashConnected) dashConnected.style.display = "flex";
 
-    state.intervalId = setInterval(pollAndSendGamepad, 50); // 20Hz
+    state.intervalId = setInterval(pollAndSendGamepad, 15); // ~66Hz
   }
 
   function stopGamepadPolling() {
@@ -176,18 +179,27 @@ document.addEventListener("DOMContentLoaded", () => {
     // ボタンの押し下げ状態の取得
     const buttonsData = gp.buttons.map(b => b.pressed);
 
-    // WebSocket経由で操縦PC(ROS2ノード)へ送信
+    // WebSocket経由で操縦PC(ROS2ノード)へ送信 (変化時は即時、アイドル時は50msごとにキープアライブ)
+    const now = performance.now();
+    const payload = JSON.stringify({
+      type: "gamepad_state",
+      axes: axesData,
+      buttons: buttonsData
+    });
     const mainWs = window.appWs || window.parent.appWs;
     if (mainWs && mainWs.readyState === WebSocket.OPEN) {
-      mainWs.send(JSON.stringify({
-        type: "gamepad_state",
-        axes: axesData,
-        buttons: buttonsData
-      }));
+      if (payload !== state.lastSentPayload || (now - state.lastSentTime) >= 50) {
+        mainWs.send(payload);
+        state.lastSentPayload = payload;
+        state.lastSentTime = now;
+      }
     }
 
-    // 画面モニターの更新
-    updateMonitorUI(axesData, buttonsData);
+    // 画面モニターの更新 (DOM負荷を抑えるため ~22Hz で間引き)
+    if ((now - state.lastUiUpdateTime) >= 45) {
+      state.lastUiUpdateTime = now;
+      updateMonitorUI(axesData, buttonsData);
+    }
   }
 
   // リアルタイムインプットモニターの描画更新
