@@ -155,7 +155,7 @@ class MddModulePlugin(BaseModulePlugin):
                             f"マイコン '{self.name}' ({hex(self.base_id)}) の待機状態へのリセットを検知したため、"
                             f"PC側の制御フラグを安全にリセットしました。"
                         )
-                        self.node.get_logger().warn(warn_msg)
+                        self.node.get_logger().warning(warn_msg)
                         self.node.publish_ui_log(f"[SYSTEM] {warn_msg}")
 
             self._publish_feedback()
