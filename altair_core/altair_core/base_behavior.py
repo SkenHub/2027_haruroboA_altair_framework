@@ -121,7 +121,7 @@ class RawCanClient:
             if key in self._warned_keys:
                 return
             self._warned_keys.add(key)
-        self.behavior.get_logger().warn(msg)
+        self.behavior.get_logger().warning(msg)
 
     def _parse_can_id(self, can_id):
         try:

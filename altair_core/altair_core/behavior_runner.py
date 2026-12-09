@@ -64,7 +64,7 @@ class BehaviorRunner(Node):
         self.get_logger().info(f"動作スクリプト起動要求を受信: {behavior_name}")
 
         if self.current_process is not None:
-            self.get_logger().warn("すでに別の動作スクリプトが実行中です。終了させてから起動します。")
+            self.get_logger().warning("すでに別の動作スクリプトが実行中です。終了させてから起動します。")
             self.stop_current_behavior()
 
         # スクリプトのフルパスを決定
@@ -166,7 +166,7 @@ class BehaviorRunner(Node):
 
             # まだ終了していなければ強制終了 (SIGKILL)
             if self.current_process.poll() is None:
-                self.get_logger().warn("プロセスが安全に終了しなかったため、強制終了 (SIGKILL) します。")
+                self.get_logger().warning("プロセスが安全に終了しなかったため、強制終了 (SIGKILL) します。")
                 os.killpg(os.getpgid(self.current_process.pid), signal.SIGKILL)
                 self.current_process.wait()
 
