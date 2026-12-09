@@ -207,7 +207,7 @@ class ModuleManager(Node):
                         zf.is_rtr = False
                         zf.data = [0] * 8
                         self.can_tx_pub.publish(zf)
-            self.get_logger().warn("[E-STOP] 緊急停止信号を受信しました。全MDD/RoboMaster出力を即時停止しました。")
+            self.get_logger().warning("[E-STOP] 緊急停止信号を受信しました。全MDD/RoboMaster出力を即時停止しました。")
             self.publish_ui_log("[E-STOP] 緊急停止信号を受信しました。")
         else:
             self.get_logger().info("[E-STOP] 緊急停止が解除されました。再開するには /altair/start_control を呼んでください。")
@@ -494,7 +494,7 @@ class ModuleManager(Node):
                     f"未応答のMDDがあります ({', '.join(unconfirmed_mdds)})。"
                     f"CANチャンネル選択 (CAN1 / CAN2) または基板の電源・配線を確認してください。"
                 )
-                self.get_logger().warn(warn_msg)
+                self.get_logger().warning(warn_msg)
                 self.publish_ui_log(f"[WARNING] {warn_msg}")
                 response.success = False
                 response.message = warn_msg
