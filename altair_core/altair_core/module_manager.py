@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import Dict
@@ -84,6 +85,7 @@ class ModuleManager(Node):
         self.mdd_feedback_cache = {}
         self.mdd_param_confirmed = {}
         self.mdd_param_sent_at = {}
+        self.mdd_recovery_pending = set()
         self.mdd_targets = {}
         self.servo_angles = {}
         self.solenoid_valves = {}
@@ -91,6 +93,7 @@ class ModuleManager(Node):
         # 制御システムの状態 (False = パラメータ送信待ち, True = 制御実行中)
         self.is_running = False
         self.is_sending_params = False
+        self.param_send_lock = threading.Lock()
         self.control_start_monotonic = 0.0
         self.emergency_stopped = False
 
@@ -131,6 +134,7 @@ class ModuleManager(Node):
         self.mdd_feedback_cache.clear()
         self.mdd_param_confirmed.clear()
         self.mdd_param_sent_at.clear()
+        self.mdd_recovery_pending.clear()
 
         config_path = self.get_config_path()
         self.get_logger().info(f"設定ファイルをロード中: {config_path}")
@@ -241,6 +245,8 @@ class ModuleManager(Node):
         """
         if self.is_sending_params:
             return
+        if self.recover_reset_mdds():
+            return
 
         # cmd_vel ウォッチドッグ: 外部 cmd_vel が途絶えたら安全のため足回りを0停止
         if self.cmd_vel_active and self.cmd_vel_timeout_sec > 0:
@@ -302,6 +308,46 @@ class ModuleManager(Node):
             rm_frame.data = list(struct.pack(">hhhh", *slots))
             self.can_tx_pub.publish(rm_frame)
 
+    def recover_reset_mdds(self):
+        """実行中にリセットしたMDDだけを再設定し、保存済みの目標値で制御を再開する"""
+        if not self.param_send_lock.acquire(blocking=False):
+            return False
+
+        pending = []
+        try:
+            if not self.is_running or self.emergency_stopped or not self.mdd_recovery_pending:
+                return False
+
+            now = time.monotonic()
+            mdd_modules = [m for m in self.config.get("modules", []) if m.get("type") == "mdd"]
+            pending = [
+                mod for mod in mdd_modules
+                if mod["name"] in self.mdd_recovery_pending
+                and not self.mdd_param_confirmed.get(mod["name"], False)
+                and (
+                    self.mdd_param_sent_at.get(mod["name"], 0.0) == 0.0
+                    or now - self.mdd_param_sent_at[mod["name"]] >= 1.5
+                )
+            ]
+            if not pending:
+                return False
+
+            self.is_sending_params = True
+            for mod in pending:
+                # Throttle retries even if parameter transmission raises before its timestamp is updated.
+                self.mdd_param_sent_at[mod["name"]] = time.monotonic()
+                self.send_single_mdd_params(mod, mdd_modules, preserve_targets=True)
+                self.get_logger().warning(
+                    f"MDD '{mod['name']}' のリセット後にパラメータを再送信しました。"
+                )
+        except Exception as e:
+            self.get_logger().error(f"MDDリセット後の再設定に失敗しました: {str(e)}")
+        finally:
+            self.is_sending_params = False
+            self.param_send_lock.release()
+
+        return bool(pending)
+
     # --- 3. CAN ➔ ROS2 フィードバック変換処理 ---
     def handle_can_rx_callback(self, frame: Frame):
         try:
@@ -312,7 +358,7 @@ class ModuleManager(Node):
             self.get_logger().error(f"CAN受信コールバック処理中にエラーが発生しました: {str(e)}")
 
     # --- 4. 複数MDD構成時のKeepaliveおよび個別MDDパラメータ送信ヘルパー ---
-    def send_keepalive_to_mdds(self, mdd_modules):
+    def send_keepalive_to_mdds(self, mdd_modules, preserve_targets=False):
         """他のMDDのパラメータ送信中に、既に制御開始したMDDがCAN受信タイムアウト(500ms)しないよう0x22xを送る"""
         for mod in mdd_modules:
             name = mod['name']
@@ -326,10 +372,15 @@ class ModuleManager(Node):
                 frame.dlc = 8
                 frame.is_extended = False
                 frame.is_rtr = False
-                frame.data = [0] * 8
+                plugin = self.module_plugins.get(name)
+                if preserve_targets and isinstance(plugin, MddModulePlugin):
+                    targets = [max(-32768, min(32767, int(t * 10))) for t in plugin.targets]
+                    frame.data = list(struct.pack("<hhhh", *targets))
+                else:
+                    frame.data = [0] * 8
                 self.can_tx_pub.publish(frame)
 
-    def send_single_mdd_params(self, module, all_mdd_modules):
+    def send_single_mdd_params(self, module, all_mdd_modules, preserve_targets=False):
         name = module['name']
         base_id = int(str(module['base_id']), 16)
         mod_ch = BaseModulePlugin.normalize_can_channel(module.get('can_channel', ''))
@@ -365,7 +416,7 @@ class ModuleManager(Node):
                 f"P={p_gain}, I={i_gain}, D={d_gain}, 車輪={diameter_dir}"
             )
             time.sleep(0.025)
-            self.send_keepalive_to_mdds(all_mdd_modules)
+            self.send_keepalive_to_mdds(all_mdd_modules, preserve_targets)
 
         # 4ch モード設定 (Base ID + 0x10 = 例: 0x210) の送信
         modes = [
@@ -400,12 +451,17 @@ class ModuleManager(Node):
         zero_frame.is_rtr = False
         zero_frame.data = [0] * 8
         self.can_tx_pub.publish(zero_frame)
-        self.send_keepalive_to_mdds(all_mdd_modules)
+        self.send_keepalive_to_mdds(all_mdd_modules, preserve_targets)
 
     # --- 5. パラメータ送信 ＆ 制御実行モード遷移トリガーサービス ---
     def handle_start_control_service(self, request, response):
         _ = request
         self.get_logger().info("スタート制御要求を受信しました。パラメータの送信を開始します。")
+
+        if not self.param_send_lock.acquire(blocking=False):
+            response.success = False
+            response.message = "別のパラメータ送信処理が実行中です。"
+            return response
 
         self.is_sending_params = True
         self.emergency_stopped = False
@@ -506,6 +562,7 @@ class ModuleManager(Node):
             self.get_logger().error(f"パラメータ送信エラー: {str(e)}")
         finally:
             self.is_sending_params = False
+            self.param_send_lock.release()
 
         return response
 

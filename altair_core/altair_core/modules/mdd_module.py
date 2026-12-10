@@ -148,6 +148,7 @@ class MddModulePlugin(BaseModulePlugin):
             if raw_status == 1:
                 self.param_confirmed = True
                 self.node.mdd_param_confirmed[self.name] = True
+                self.node.mdd_recovery_pending.discard(self.name)
             else:
                 sent_at = self.node.mdd_param_sent_at.get(self.name, 0.0)
                 in_grace_period = (time.monotonic() - sent_at) < 1.5
@@ -157,13 +158,10 @@ class MddModulePlugin(BaseModulePlugin):
                     ):
                         self.param_confirmed = False
                         self.node.mdd_param_confirmed[self.name] = False
-                        self.node.is_running = False
-                        for p in self.node.module_plugins.values():
-                            if isinstance(p, MddModulePlugin):
-                                p.set_targets_direct([0.0, 0.0, 0.0, 0.0])
+                        self.node.mdd_recovery_pending.add(self.name)
                         warn_msg = (
                             f"マイコン '{self.name}' ({hex(self.base_id)}) の待機状態へのリセットを検知したため、"
-                            f"PC側の制御フラグを安全にリセットしました。"
+                            f"実行中の制御を継続しながらパラメータを再送信します。"
                         )
                         self.node.get_logger().warning(warn_msg)
                         self.node.publish_ui_log(f"[SYSTEM] {warn_msg}")
