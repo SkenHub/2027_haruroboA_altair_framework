@@ -205,10 +205,4 @@ class MddModulePlugin(BaseModulePlugin):
     @classmethod
     def create_behavior_client(cls, behavior_node, name: str, module_config: dict):
         return MddClient(behavior_node, name)
-[INFO] [1796808239.778535406] [behavior_runner]: [blockly_behavior.py] [INFO] [1796808239.777992044] [blockly_behavior_node]: BlocklyマクロBehaviorが初期化されました。
-[INFO] [1796808239.779004137] [behavior_runner]: [blockly_behavior.py] [INFO] [1796808239.778563359] [blockly_behavior_node]: 動作プログラム blockly_behavior_node が初期化されました。
-[INFO] [1796808239.779657977] [behavior_runner]: [blockly_behavior.py] [INFO] [1796808239.779169358] [blockly_behavior_node]: 周期実行ループを開始します (周波数: 500.0 Hz)...
-[INFO] [1796808285.907050244] [behavior_runner]: 動作スクリプト停止要求を受信しました。
-[INFO] [1796808285.907345709] [behavior_runner]: プロセスグループ 99240 に停止信号 (SIGINT) を送信します...
-[INFO] [1796808285.919625646] [behavior_runner]: [blockly_behavior.py] --- Blocklyマクロの実行を開始します ---
-[INFO] [1796808285.920267984] [behavior_runner]: [blockly_behavior.py] [ERROR] [1796808285.919670480] [blockly_behavior_node]: マクロ実行中にエラーが発生しました: cannot use Destroyable because destruction was requested
+
